@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ayudante para validación de perfiles · BanIn SENA (v21 · Login + Google Sheets Sync)</title>
+  <link rel="stylesheet" href="app.css" />
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Ayudante para validación de perfiles · BanIn SENA <span class="badge badge-sena" style="margin-left:6px;">v21</span></h1>
+        <p>Extracción JS + SNIES NBC (DeepSeek) + Corte Post-Grado + Gantt Tiempo Neto + Auditoría Soportes + Google Sheets</p>
+      </div>
+      <div class="topbar-controls">
+        <div class="control-pill"><label for="evaluadorName">Evaluador</label><input type="text" id="evaluadorName" placeholder="Héctor Fabio Hoyos" style="width:155px;" /></div>
+        <div class="control-pill"><label for="apiKey">DeepSeek API Key</label><input type="password" id="apiKey" placeholder="sk-..." autocomplete="off" /></div>
+        <div class="control-pill"><label for="modelSelect">Modelo</label><select id="modelSelect"><option value="deepseek-chat" selected>deepseek-chat</option><option value="deepseek-reasoner">deepseek-reasoner</option></select></div>
+        <div class="control-pill"><label for="cutoffDate">Fecha corte</label><input type="date" id="cutoffDate" /></div>
+        <button class="btn" id="btnTheme" type="button" title="Cambiar tema">Tema</button>
+        <div class="user-session-pill hidden" id="userSessionPill">
+          <span id="userSessionBadge">👤 Sin sesión</span>
+          <button class="btn btn-logout" id="btnLogout" type="button" title="Cerrar sesión o cambiar evaluador">Salir</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- ===================== MODAL DE ACCESO (LOGIN) ===================== -->
+    <div class="login-overlay hidden" id="loginOverlay" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+      <div class="login-modal">
+        <div class="login-modal-header">
+          <span class="badge badge-sena">BanIn SENA · v21</span>
+          <h2 id="loginModalTitle">Control de Acceso Evaluadores</h2>
+          <p>Identifícate con tu usuario registrado en Google Sheets para habilitar la sesión y la trazabilidad.</p>
+        </div>
+        <form id="loginForm" class="login-form" autocomplete="off">
+          <div class="login-field">
+            <label for="loginUsuario">Usuario</label>
+            <input type="text" id="loginUsuario" placeholder="Ej. administrador" required />
+          </div>
+          <div class="login-field">
+            <label for="loginPassword">Contraseña</label>
+            <div class="login-pass-wrap">
+              <input type="password" id="loginPassword" placeholder="••••••••" required />
+              <button type="button" class="btn-toggle-pass" id="btnTogglePass" title="Mostrar u ocultar contraseña">👁️</button>
+            </div>
+          </div>
+          <div class="login-error hidden" id="loginErrorMsg"></div>
+          <div class="login-actions">
+            <button type="submit" class="btn btn-primary" id="btnLoginSubmit" style="width:100%;justify-content:center;padding:10px 14px;">Ingresar al sistema</button>
+            <button type="button" class="btn" id="btnLoginDemo" style="width:100%;justify-content:center;">Acceso rápido local (Modo prueba)</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <section class="sheets-bar" aria-label="Conexión Google Sheets Datalogging">
+      <div class="sheets-bar-left">
+        <span style="font-weight:700;white-space:nowrap;">📊 Google Sheets API:</span>
+        <input type="text" class="sheets-url-input" id="sheetsWebAppUrl" placeholder="https://script.google.com/macros/s/.../exec" />
+      </div>
+      <div class="sheets-bar-right">
+        <span class="badge badge-neutral" id="sheetsConnBadge">Sin verificar</span>
+        <button class="btn" id="btnPingSheets" type="button">Probar conexión</button>
+      </div>
+    </section>
+
+    <nav class="app-nav" aria-label="Secciones de la aplicación">
+      <button class="nav-tab active" data-view="view-hoja-vida" type="button"><span class="tab-index">1</span> Valoración Hoja de Vida</button>
+      <button class="nav-tab" data-view="view-soportes" type="button"><span class="tab-index">2</span> Valoración de Soportes <span class="tab-badge hidden" id="navBadgeSoportes">0</span></button>
+      <button class="nav-tab" data-view="view-cierre" type="button"><span class="tab-index">3</span> Cierre y Dictamen Final</button>
+    </nav>
+
+    <!-- ===================== VISTA 1: HOJA DE VIDA ===================== -->
+    <section class="view active" id="view-hoja-vida">
+      <section class="rules-bar" aria-label="Configuración de reglas de valoración">
+        <div class="rule-item">
+          <div class="rule-head"><span>Regla de Docencia (SENA)</span><span class="badge badge-sena">BanIn</span></div>
+          <select id="ruleDocencia"><option value="B" selected>[B] Docencia = Externa + SENA (default)</option><option value="A">[A] Docencia = Solo externa (SENA aparte)</option></select>
+        </div>
+        <div class="rule-item">
+          <div class="rule-head"><span>Regla de Licenciados</span><span class="badge badge-educacion">Respaldo</span></div>
+          <label class="toggle-row"><span>Docencia respalda exp. técnica</span><input type="checkbox" id="ruleLicenciados" checked /></label>
+        </div>
+        <div class="rule-item">
+          <div class="rule-head"><span>Traslapes Simultáneos</span><span class="badge badge-neutral">30.44 d/m</span></div>
+          <label class="toggle-row"><span>Fusionar (fecha más antigua y reciente)</span><input type="checkbox" id="ruleFusionar" checked /></label>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-title">
+          <span>1. Cargar archivo del aspirante (.xlsx / .xls)</span>
+          <button class="btn hidden" id="btnReset" type="button">Limpiar sesión</button>
+        </div>
+        <div class="dropzone" id="dropzone">
+          <strong>Arrastra aquí el archivo Excel del aspirante o haz clic para seleccionarlo</strong>
+          <span>El procesamiento inicia en limpio. No se almacenan ni precargan datos de candidatos.</span>
+          <input type="file" id="fileInput" accept=".xlsx,.xls" class="hidden" />
+        </div>
+        <div class="status-line hidden" id="statusLine"></div>
+      </section>
+
+      <section class="card hidden" id="extractedSection">
+        <div class="section-title">
+          <span>2. Datos extraídos y separados por JS (antes de evaluar)</span>
+          <button class="btn btn-ai" id="btnEvaluate" type="button">Evaluar Perfil con IA y Generar Gantt</button>
+        </div>
+        <div class="grid-12" style="margin-bottom: 8px;">
+          <div class="col-4 meta-box">
+            <div class="meta-label">Identificación / Registro</div>
+            <div id="metaAspirante" style="font-weight: 700;"></div>
+            <div id="metaId" style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px;"></div>
+            <div id="metaNecesidad" style="font-size: 0.82rem; margin-top: 6px;"></div>
+          </div>
+          <div class="col-8 meta-box">
+            <div class="meta-label"><span>Perfil requerido por la necesidad (Perfil instructor)</span><span class="badge badge-educacion" id="metaPerfilFuente"></span></div>
+            <div class="perfil-text" id="metaPerfil"></div>
+          </div>
+        </div>
+
+        <details class="accordion" id="accFormacion" open>
+          <summary>
+            <span class="acc-left"><span class="acc-chevron">▶</span> A. Formación Académica / Profesión (Compuerta obligatoria y referencia de fecha de grado)</span>
+            <span class="badge badge-educacion" id="badgeCountEdu">0 registros</span>
+          </summary>
+          <div class="acc-body">
+            <div class="table-wrap">
+              <table><thead><tr><th>Nivel / Categoría</th><th>Programa / Título obtenido</th><th>Institución</th><th>Estado</th><th>Fecha grado</th></tr></thead><tbody id="tbodyEducacion"></tbody></table>
+            </div>
+          </div>
+        </details>
+
+        <details class="accordion" id="accExperiencia" open>
+          <summary>
+            <span class="acc-left"><span class="acc-chevron">▶</span> B. Trayectoria Laboral / Técnica / Docente / Instructor SENA (Registros separados)</span>
+            <span class="badge badge-tecnica" id="badgeCountExp">0 registros</span>
+          </summary>
+          <div class="acc-body">
+            <div class="table-wrap">
+              <table><thead><tr><th>Categoría</th><th>Cargo / Título</th><th>Ocupación</th><th>Institución</th><th>Inicio</th><th>Fin</th></tr></thead><tbody id="tbodyExperiencia"></tbody></table>
+            </div>
+          </div>
+        </details>
+
+        <details class="accordion">
+          <summary>
+            <span class="acc-left"><span class="acc-chevron">▶</span> Registros descartados automáticamente por regla estructural (cursos informales, cédula, matrícula, etc.)</span>
+            <span class="badge badge-neutral" id="badgeCountRuido">0 descartados</span>
+          </summary>
+          <div class="acc-body">
+            <div id="ruidoResumen" style="font-size: 0.82rem; color: var(--text-muted);"></div>
+          </div>
+        </details>
+      </section>
+
+      <section class="alert-out-of-profile" id="outOfProfileBox">
+        <div class="meta-label">
+          <span>Validación de Profesión y Punto de Corte Post-Grado</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-danger" id="btnGuardarSheetsRechazoV1" type="button">Guardar NO CUMPLE en Google Sheets</button>
+            <button class="btn" id="btnIrCierreDesdeRechazoV1" type="button">Ver Cierre →</button>
+          </div>
+        </div>
+        <div class="verdict-banner verdict-nocumple">
+          <div class="verdict-top-row"><span class="verdict-pill nocumple">NO CUMPLE</span><div class="verdict-direct-text" id="rejectDirectReason"></div></div>
+        </div>
+        <div style="font-size: 0.86rem;"><strong>Título habilitante:</strong> Ninguno <span id="rejectNbcInfo"></span></div>
+        <p style="color: var(--text-muted); font-size: 0.83rem; margin: 8px 0 0;">Al no cumplir con la profesión o formación base exigida por el perfil, <strong>no se construye el diagrama de Gantt</strong>.</p>
+        <div id="sheetsStatusRechazoV1" class="hidden"></div>
+      </section>
+
+      <section class="card hidden" id="resultSection">
+        <div class="section-title">
+          <span>3. Dictamen Integral de Perfil y Diagrama de Gantt (Partición Pre/Post-Grado y Tiempo Neto)</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-primary" id="btnIrSoportesDesdeV1" type="button">Continuar a Soportes →</button>
+            <button class="btn btn-success" id="btnIrCierreDesdeV1" type="button">Ir directo a Cierre →</button>
+            <button class="btn btn-sena" id="btnGuardarSheetsV1" type="button" style="background:var(--sena);color:#fff;border-color:transparent;">Guardar en Google Sheets</button>
+            <button class="btn" id="btnDownloadJson" type="button">Descargar JSON depurado</button>
+          </div>
+        </div>
+        <div id="sheetsStatusV1" class="hidden" style="margin-bottom:12px;"></div>
+        <div class="meta-box" id="dictamenBox" style="margin-bottom: 16px; border-left: 4px solid var(--docente);">
+          <div class="meta-label">Validación de Profesión Aprobada y Punto de Corte Post-Grado</div>
+          <div class="verdict-banner verdict-cumple" id="verdictBanner">
+            <div class="verdict-top-row"><span class="verdict-pill cumple" id="verdictPill">CUMPLE</span><div class="verdict-direct-text" id="approveDirectReason"></div></div>
+            <ul class="criteria-list" id="approveCriteriaList"></ul>
+          </div>
+          <div id="approveReason" style="font-size: 0.88rem;"></div>
+        </div>
+        <div class="kpi-grid" id="kpiGrid"></div>
+        <div class="legend">
+          <span class="legend-item"><span class="dot" style="background: var(--educacion);"></span> Hito de Grado</span>
+          <span class="legend-item"><span class="line-red-legend"></span> Línea de Corte de Grado</span>
+          <span class="legend-item"><span class="dot" style="background: var(--tecnica);"></span> Técnica NBC (Post-Grado Válida)</span>
+          <span class="legend-item"><span class="dot" style="background: var(--docente);"></span> Docente (Post-Grado Válida)</span>
+          <span class="legend-item"><span class="dot" style="background: var(--sena);"></span> Instructor SENA (Post-Grado)</span>
+          <span class="legend-item"><span class="dot-pre"></span> Tramo Pre-Grado (Excluido del cómputo)</span>
+          <span class="legend-item"><span class="dot-overlap"></span> Franja de Solapamiento</span>
+          <span class="legend-item"><span class="dot-neto"></span> Tiempo Neto Consolidado (Post-Grado)</span>
+        </div>
+        <div class="gantt-wrap" id="ganttContainer"></div>
+
+        <details class="accordion accordion-warning hidden" id="accSolapamientos">
+          <summary>
+            <span class="acc-left"><span class="acc-chevron">▶</span> <span id="accSolapamientosTitle">⚠️ Franjas de solapamiento detectadas</span></span>
+            <span class="badge badge-warning" id="accSolapamientosBadge">Ver detalle</span>
+          </summary>
+          <div class="acc-body" id="ganttOverlapSummary" style="font-size:0.82rem;line-height:1.5;"></div>
+        </details>
+
+        <details class="accordion" id="accAuditoria">
+          <summary>
+            <span class="acc-left"><span class="acc-chevron">▶</span> Auditoría detallada por contrato y partición Pre-Grado / Post-Grado</span>
+            <span class="badge badge-neutral" id="accAuditoriaBadge">0 registros</span>
+          </summary>
+          <div class="acc-body">
+            <div class="table-wrap">
+              <table><thead><tr><th>Estado</th><th>Categoría</th><th>Registro</th><th>Rango Completo y Partición</th><th>Pre-Grado</th><th>Post-Grado Válido</th><th>Criterio IA y Reglas Aplicadas</th></tr></thead><tbody id="tbodyAudit"></tbody></table>
+            </div>
+          </div>
+        </details>
+
+        <details class="accordion">
+          <summary>
+            <span class="acc-left"><span class="acc-chevron">▶</span> Ver JSON estructurado final (con subtramos Pre/Post-Grado y verificación de requisitos)</span>
+          </summary>
+          <div class="acc-body">
+            <pre class="json-box" id="jsonPreview"></pre>
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <!-- ===================== VISTA 2: SOPORTES ===================== -->
+    <section class="view" id="view-soportes">
+      <div class="soporte-alerta-vista1 hidden" id="soporteAlertaVista1">
+        <h3>Primero debes completar la Valoración Hoja de Vida</h3>
+        <p>Este módulo consume únicamente los ítems válidos post-grado de la Vista 1. Carga el Excel, evalúa el perfil y vuelve aquí para subir los soportes documentales.</p>
+        <button class="btn btn-primary" id="btnIrVista1" type="button">Ir a Valoración Hoja de Vida</button>
+      </div>
+
+      <div id="soporteContenido" class="hidden">
+        <section class="card" style="padding-bottom: 16px;">
+          <div class="section-title">
+            <span>Dashboard Checklist de Soportes Válidos Post-Grado (Permanente)</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn" id="btnDownloadJsonSoportes" type="button">Descargar JSON de Soportes</button>
+            </div>
+          </div>
+
+          <div class="meta-box" style="margin-bottom: 14px; display:flex; flex-wrap:wrap; justify-content:space-between; gap:12px; align-items:center;">
+            <div>
+              <div class="meta-label">Aspirante y necesidad</div>
+              <div id="soporteMetaAspirante" style="font-weight: 700;"></div>
+              <div id="soporteMetaNecesidad" style="font-size: 0.82rem; color: var(--text-muted); margin-top: 2px;"></div>
+            </div>
+            <div style="text-align:right; font-size:0.8rem; color:var(--text-muted);">
+              <div><strong>Corte Post-Grado:</strong> <span id="soporteMetaCorte">—</span></div>
+              <div>Ítems 100% pre-grado o no pertinentes excluidos automáticamente.</div>
+            </div>
+          </div>
+
+          <div class="minimos-assistant hidden" id="minimosAssistant"></div>
+
+          <div class="checklist-dashboard" id="checklistDashboard">
+            <div class="checklist-header">
+              <div>
+                <strong style="font-size:0.92rem;">Ítems a soportar (<span id="chkTotalCount">0</span> efectivos)</strong>
+                <div style="font-size:0.78rem;color:var(--text-muted);">Haz clic sobre cualquier tarjeta para ver el detalle exacto del requisito, fechas, tiempo neto y PDFs asignados.</div>
+              </div>
+              <div class="checklist-stats" id="checklistStats"></div>
+            </div>
+            <div class="checklist-grid" id="checklistGrid"></div>
+            <div class="chk-inspector hidden" id="chkInspector"></div>
+          </div>
+
+          <div id="soporteAuditorCrossAlert"></div>
+
+          <div class="verdict-banner verdict-incompleto" id="soporteVerdictBanner" style="margin-top: 12px; margin-bottom: 0;">
+            <div class="verdict-top-row"><span class="verdict-pill incompleto" id="soporteVerdictPill">INCOMPLETO</span><div class="verdict-direct-text" id="soporteVerdictTexto"></div></div>
+            <div id="soporteVerdictDetalle" style="font-size: 0.84rem; color: var(--text-muted);"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-title">
+            <span>1. Subir PDFs de soporte (Proyección automática IA + ajuste manual)</span>
+            <button class="btn btn-ai" id="btnValidarDocumentos" type="button" disabled>Validar documentos con IA</button>
+          </div>
+          <div class="soporte-dropzone-global" id="soporteDropzoneGlobal">
+            <strong>Arrastra aquí los PDFs de soporte o haz clic para seleccionarlos</strong>
+            <span>Solo archivos .pdf · Puedes subir varios a la vez (incluso múltiples certificados de una misma entidad)</span>
+            <input type="file" id="soporteFileInput" accept=".pdf" multiple class="hidden" />
+          </div>
+          <ul class="cola-pdfs" id="soporteColaPdfs"></ul>
+          <div class="progreso-wrap hidden" id="soporteProgresoWrap">
+            <div class="progreso-barra"><div class="progreso-fill" id="soporteProgresoFill"></div></div>
+            <div class="progreso-texto" id="soporteProgresoTexto"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-title">
+            <span>2. Proyección de correspondencia IA, reasignación manual y visor documental</span>
+            <span style="font-size:0.78rem;color:var(--text-muted);">Usa el selector desplegable para corregir a qué soporte del checklist pertenece cada PDF</span>
+          </div>
+          <div class="soporte-layout">
+            <div class="table-wrap">
+              <table class="soporte-tabla-clasificacion">
+                <thead><tr><th style="width: 34%;">Archivo PDF</th><th style="width: 46%;">Corresponde a (Checklist)</th><th style="width: 20%;">Semáforo</th></tr></thead>
+                <tbody id="soporteTablaClasificacion"></tbody>
+              </table>
+            </div>
+            <div class="detalle-sidebar hidden" id="detalleSidebar">
+              <div class="detalle-sidebar-header">
+                <span id="detalleSidebarTitle">Detalle del documento</span>
+                <button class="detalle-sidebar-close" id="btnCerrarSidebar" type="button">✕</button>
+              </div>
+              <div class="detalle-sidebar-body">
+                <div class="pdf-viewer-container" id="pdfViewerContainer"></div>
+                <div class="detalle-contenido" id="detalleSidebarContent"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <details class="accordion" style="margin-top: 8px;">
+          <summary><span class="acc-left"><span class="acc-chevron">▶</span> Ver JSON estructurado de Soportes</span></summary>
+          <div class="acc-body">
+            <pre class="json-box" id="soporteJsonPreview"></pre>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ===================== VISTA 3: CIERRE ===================== -->
+    <section class="view" id="view-cierre">
+      <div class="soporte-alerta-vista1 hidden" id="cierreAlertaVista1">
+        <h3>Aún no hay valoración activa</h3>
+        <p>Completa primero la Valoración Hoja de Vida (Fase 1) para emitir el dictamen consolidado de cierre.</p>
+        <button class="btn btn-primary" id="btnIrVista1DesdeCierre" type="button">Ir a Valoración Hoja de Vida</button>
+      </div>
+
+      <div id="cierreContenido" class="hidden">
+        <section class="card">
+          <div class="section-title">
+            <span>Cierre y Dictamen Integral BanIn SENA</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <span class="badge badge-neutral" id="cierreRutaBadge">Ruta: Fase 1 → Fase 3</span>
+              <button class="btn btn-success" id="btnGuardarSheetsCierre" type="button">💾 Guardar Cierre en Google Sheets</button>
+              <button class="btn btn-primary" id="btnDescargarActaCierre" type="button">Descargar Dictamen (JSON)</button>
+            </div>
+          </div>
+          <div id="sheetsStatusCierre" class="hidden" style="margin-bottom:14px;"></div>
+
+          <!-- 1. Encabezado del aspirante, necesidad y corte post-grado -->
+          <div class="cierre-exec-header">
+            <div>
+              <div class="meta-label">Aspirante y necesidad</div>
+              <div id="cierreMetaAspirante" style="font-weight:700;font-size:0.98rem;">—</div>
+              <div id="cierreMetaNecesidad" style="font-size:0.83rem;color:var(--text-muted);margin-top:2px;">—</div>
+            </div>
+            <div style="text-align:right;font-size:0.81rem;color:var(--text-muted);">
+              <div><strong>Corte Post-Grado:</strong> <span id="cierreMetaCorte">—</span></div>
+              <div>Ítems 100% pre-grado o no pertinentes excluidos automáticamente.</div>
+            </div>
+          </div>
+
+          <!-- 2. Dictamen Integral de Perfil -->
+          <div class="meta-box" id="cierreDictamenBox" style="margin-bottom:16px;border-left:4px solid var(--docente);">
+            <div class="meta-label">
+              <span>Dictamen Integral de Perfil y Validación Documental</span>
+              <span id="cierreEstadoSoportesTag" class="badge badge-neutral">Sin revisión de soportes</span>
+            </div>
+            <div class="verdict-banner verdict-cumple" id="cierreVerdictBanner">
+              <div class="verdict-top-row">
+                <span class="verdict-pill cumple" id="cierreVerdictPill">CUMPLE</span>
+                <div class="verdict-direct-text" id="cierreVerdictTexto"></div>
+              </div>
+              <ul class="criteria-list" id="cierreCriteriaList"></ul>
+            </div>
+            <div id="cierreResumenLinea" style="font-size:0.86rem;line-height:1.45;"></div>
+          </div>
+
+          <!-- 3. Dashboard Consolidado de Meses: Hoja de Vida (Fase 1) vs. Validado en Fase 2 -->
+          <div class="section-title" style="margin-top:6px;">
+            <span>Consolidado de Experiencia Post-Grado (Hoja de Vida vs. Respaldo en Fase 2)</span>
+            <span style="font-size:0.78rem;color:var(--text-muted);">Fusión de intervalos (30.44 d/m) · Contempla solapamientos</span>
+          </div>
+          <div class="cierre-grid" id="cierreGrid"></div>
+
+          <!-- 4. Diagrama de Gantt al cierre -->
+          <div id="cierreGanttSection" style="margin-top:8px;margin-bottom:16px;">
+            <div class="section-title">
+              <span>Diagrama de Gantt Consolidado (Partición Pre/Post-Grado y Tiempo Neto)</span>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><span class="dot" style="background: var(--educacion);"></span> Hito de Grado</span>
+              <span class="legend-item"><span class="line-red-legend"></span> Línea de Corte de Grado</span>
+              <span class="legend-item"><span class="dot" style="background: var(--tecnica);"></span> Técnica NBC (Post-Grado Válida)</span>
+              <span class="legend-item"><span class="dot" style="background: var(--docente);"></span> Docente (Post-Grado Válida)</span>
+              <span class="legend-item"><span class="dot" style="background: var(--sena);"></span> Instructor SENA (Post-Grado)</span>
+              <span class="legend-item"><span class="dot-pre"></span> Tramo Pre-Grado (Excluido del cómputo)</span>
+              <span class="legend-item"><span class="dot-overlap"></span> Franja de Solapamiento</span>
+              <span class="legend-item"><span class="dot-neto"></span> Tiempo Neto Consolidado (Post-Grado)</span>
+            </div>
+            <div class="gantt-wrap" id="cierreGanttContainer"></div>
+          </div>
+
+          <!-- Trazabilidad ítem por ítem en acordeón -->
+          <details class="accordion" id="accCierreTrazabilidad" style="margin-bottom:14px;">
+            <summary>
+              <span class="acc-left"><span class="acc-chevron">▶</span> Trazabilidad ítem por ítem (Hoja de Vida Post-Grado vs. Soportes PDF)</span>
+              <span class="badge badge-neutral" id="badgeCierreItemsCount">0 ítems</span>
+            </summary>
+            <div class="acc-body">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Ítem Checklist</th>
+                      <th>Rango Post-Grado</th>
+                      <th>Meses Netos HV</th>
+                      <th>PDF(s) Asignado(s)</th>
+                      <th>Semáforo Fase 2</th>
+                      <th>Decisión / Observación</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbodyCierreConsolidado"></tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+
+          <div class="meta-box">
+            <div class="meta-label">Concepto / Observaciones finales del validador</div>
+            <textarea class="cierre-observaciones" id="cierreObservaciones" placeholder="Escribe aquí el concepto final de cierre para el comité o archivo BanIn..."></textarea>
+          </div>
+        </section>
+      </div>
+    </section>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
