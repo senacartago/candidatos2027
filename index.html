@@ -470,9 +470,13 @@
                 <label for="cutoffDate">Corte</label>
                 <input type="date" id="cutoffDate" />
               </div>
+              <div class="control-pill" id="cfWorkerControlPill">
+                <label for="cfWorkerUrl">Cloudflare Worker</label>
+                <input type="url" id="cfWorkerUrl" placeholder="https://banin-deepseek-proxy.hfhoyos.workers.dev" autocomplete="off" style="width:210px;" />
+              </div>
               <div class="control-pill" id="apiKeyControlPill">
                 <label for="apiKey">DeepSeek Key (Opcional)</label>
-                <input type="password" id="apiKey" placeholder="sk-..." autocomplete="off" style="width:125px;" />
+                <input type="password" id="apiKey" placeholder="sk-... (si no usa Worker)" autocomplete="off" style="width:130px;" />
               </div>
             </div>
           </header>
