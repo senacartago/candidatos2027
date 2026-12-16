@@ -732,10 +732,14 @@ function renderCierreWorkspace() {
               <td>${Number(x.mesesPre || 0).toFixed(2)} m</td>
               <td>${Number(x.mesesPost || 0).toFixed(2)} m</td>
               <td><strong>${Number(x.mesesValidos || 0).toFixed(2)} m</strong></td>
-              <td>${pertBadge}<br><span style="font-size:0.73rem; color:var(--text-muted);">${escapeHtml(x.pertReason || "")}</span></td>
+              <td>${pertBadge}<br><span style="font-size:0.73rem; color:var(--text-muted);">${escapeHtml(x.pertReason || "")}</span>
+                <div style="margin-top:4px;"><button type="button" class="btn btn-xs btn-cierre-verificar" data-exp-id="${escapeHtml(x.id || "")}">Verificar soportes</button></div></td>
             </tr>`;
         }).join("")
       : `<tr><td colspan="7" style="text-align:center; color:var(--text-muted);">Sin experiencias registradas en el snapshot.</td></tr>`;
+    $("cierreTbodyExperiencias").querySelectorAll(".btn-cierre-verificar").forEach((b) => {
+      b.addEventListener("click", () => abrirSoportesDesdeActa(b.dataset.expId));
+    });
 
     if (typeof renderGanttSVG === "function") {
       const reconCand = buildReconstructedCandidateFromSnapshot(snap, rec);
