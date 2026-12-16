@@ -29,6 +29,11 @@ function resolveLicenciado(cand, habilitante) {
   return { active: auto, auto, source: "automatico" };
 }
 
+// Huella del perfil: sin acentos, sin mayúsculas y con espacios y saltos de línea colapsados.
+function claveNormPerfil(texto) {
+  return normalizeText(texto).replace(/\s+/g, " ").trim().slice(0, 90);
+}
+
 function evaluateCandidate(cand) {
   const globalCutoffStr = $("cutoffDate").value || new Date().toISOString().slice(0, 10);
   const effectiveCutoffStr = cand.fecha_formalizacion || globalCutoffStr;
@@ -42,7 +47,7 @@ function evaluateCandidate(cand) {
   const mergeOverlaps = true; // Traslapes dentro de la misma naturaleza siempre se fusionan.
 
   const hasPerfil = Boolean(cand.perfil_requerido && cand.perfil_requerido.trim().length >= 15);
-  const samePerfilAsMaster = !state.masterPerfil || !hasPerfil || normalizeText(cand.perfil_requerido).slice(0, 90) === normalizeText(state.masterPerfil).slice(0, 90);
+  const samePerfilAsMaster = !state.masterPerfil || !hasPerfil || claveNormPerfil(cand.perfil_requerido) === claveNormPerfil(state.masterPerfil);
 
   const activeNBCInfo = state.masterNBCInfo.requiredNBCs.length ? state.masterNBCInfo : extractNBCsFromProfile(cand.perfil_requerido);
   const nbcMeta = {};
