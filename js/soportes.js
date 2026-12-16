@@ -1,0 +1,519 @@
+// =========================================================================
+// SOPORTES: verificación manual sobre la evaluación GUARDADA en Sheets.
+// Se parte del snapshot de la persona (igual que el Acta de Cierre), se
+// editan experiencias (con o sin PDF), se recalculan totales y veredicto,
+// y al validar se crea una versión nueva con los ajustes.
+// Los PDF viven solo en memoria; nunca se suben.
+// =========================================================================
+const PDFJS_LIB_URL = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+const PDFJS_WORKER_URL = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+const soportesState = {
+  nec: "",            // NEC seleccionada
+  key: "",            // clave compuesta de la persona (igual que Cierre)
+  rec: null,          // registro de Cierre (id, NEC, versión...)
+  snapOriginal: null, // evaluación guardada tal como vino de Sheets
+  snap: null,         // copia de trabajo con los ajustes
+  selExpId: null,     // experiencia seleccionada
+  files: [], activeIdx: -1, pdfDoc: null, pageNum: 1, scale: 1.3,
+  asoc: {}            // { [key]: [ajuste pendiente o validado] }
+};
+
+const sopClone_ = (o) => JSON.parse(JSON.stringify(o));
+const sopNum_ = (v) => Number(v) || 0;
+
+function sopSetEstado_(texto, color) {
+  ["sopEstado", "sopEstadoGlobal"].forEach((id) => {
+    const el = $(id);
+    if (el) { el.textContent = texto; el.style.color = color || "var(--text-muted)"; }
+  });
+}
+
+// ---------- Selección de persona (lista desde Sheets, agrupada por NEC) ----------
+async function cargarListaSoportes_() {
+  if (typeof fvState !== "undefined" && !fvState.liveSynced && typeof syncFuentesVerdadFromSheets === "function") {
+    await syncFuentesVerdadFromSheets();
+  }
+  return typeof getCierreAvailableRecords === "function" ? getCierreAvailableRecords() : [];
+}
+
+async function cargarPersonaSoportes_(key, expId) {
+  soportesState.key = key;
+  soportesState.selExpId = expId || null;
+  soportesState.snap = null;
+  soportesState.snapOriginal = null;
+  renderSoportes();
+  await selectCierrePostulado(key); // carga desde Sheets (o memoria) y deja el snapshot en cierreState
+  const snap = cierreState.currentSnapshot;
+  soportesState.rec = cierreState.currentRecord;
+  if (snap) {
+    soportesState.snapOriginal = sopClone_(snap);
+    soportesState.snap = sopClone_(snap);
+    soportesState.nec = snap.codigo_nec || soportesState.nec;
+  } else {
+    sopSetEstado_("No se pudo cargar la evaluación guardada de esta persona.", "#b91c1c");
+  }
+  renderSoportes();
+}
+
+function abrirSoportesDesdeActa(expId) {
+  const key = cierreState.selectedKey;
+  if (!key) return;
+  switchAppView("soportes");
+  cargarPersonaSoportes_(key, expId);
+}
+
+// ---------- Recalculo de totales y veredicto (sobre el snapshot) ----------
+function recalcularSnapshotSoportes_(snap) {
+  const exps = snap.experiencias || [];
+  const suma = (cat) => exps
+    .filter((x) => x.isPertinent && x.categoria === cat)
+    .reduce((a, x) => a + sopNum_(x.mesesValidos), 0);
+  const tec = +suma("tecnica").toFixed(2);
+  const sena = +suma("instructor_sena").toFixed(2);
+  const doc = +suma("docencia").toFixed(2);
+  const reglas = snap.reglas || {};
+  const docNeto = +(reglas.doc_incluye_sena ? doc + sena : doc).toFixed(2);
+  const total = +(tec + docNeto).toFixed(2);
+
+  snap.meses = {
+    ...(snap.meses || {}),
+    tecnico_neto: tec,
+    docente_externo_neto: doc,
+    sena_neto: sena,
+    docente_mas_sena_neto: +(doc + sena).toFixed(2),
+    docente_computado_neto: docNeto,
+    total_neto: total
+  };
+
+  const r1t = sopNum_(reglas.req_tec_1), r1d = sopNum_(reglas.req_doc_1);
+  const r2t = sopNum_(reglas.req_tec_2), r2d = sopNum_(reglas.req_doc_2);
+  const cumple1 = tec >= r1t && docNeto >= r1d && total >= r1t + r1d;
+  const cumple2 = tec >= r2t && docNeto >= r2d && total >= r2t + r2d;
+  const nbc = snap.nbc_status || "";
+
+  if (nbc === "NO_COINCIDE" || nbc === "SIN_TITULO" || !snap.habilitante) {
+    // Lo que falla es el NBC: los soportes de tiempo no lo corrigen. Se conserva el dictamen original.
+    return { status: snap.status, motivo: snap.motivo, tec, docNeto };
+  }
+  if (!(cumple1 || cumple2)) {
+    const faltas = [];
+    if (tec < r2t) faltas.push(`técnica ${tec.toFixed(2)}m < ${r2t}m`);
+    if (docNeto < r2d) faltas.push(`docencia ${docNeto.toFixed(2)}m < ${r2d}m`);
+    if (total < r2t + r2d) faltas.push(`total neto ${total.toFixed(2)}m < ${r2t + r2d}m`);
+    return { status: "NO CUMPLE", motivo: `Tiempos insuficientes: ${faltas.join("; ")}.`, tec, docNeto };
+  }
+  if (nbc === "VERIFICAR_NBC") {
+    return { status: "VERIFICAR NBC", motivo: `Tiempos cumplen (${tec.toFixed(2)}m téc, ${docNeto.toFixed(2)}m doc), pero requiere confirmar el NBC.`, tec, docNeto };
+  }
+  return { status: "CUMPLE", motivo: `Tiempos cumplen (${tec.toFixed(2)}m téc, ${docNeto.toFixed(2)}m doc).`, tec, docNeto };
+}
+
+function aplicarRecalculoSoportes_() {
+  const r = recalcularSnapshotSoportes_(soportesState.snap);
+  soportesState.snap.status = r.status;
+  soportesState.snap.motivo = r.motivo;
+}
+
+// ---------- Archivos PDF (solo memoria) ----------
+function cargarPdfJsSoportes_() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = PDFJS_LIB_URL;
+    s.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL; resolve(window.pdfjsLib); };
+    s.onerror = () => reject(new Error("No se pudo cargar pdf.js desde la CDN."));
+    document.head.appendChild(s);
+  });
+}
+
+function agregarArchivosSoportes_(lista) {
+  lista.forEach((f) => {
+    if (!/\.pdf$/i.test(f.name)) return;
+    if (soportesState.files.some((x) => x.name === f.name && x.size === f.size)) return;
+    soportesState.files.push({ name: f.name, size: f.size, file: f });
+  });
+  renderSoportes();
+}
+
+async function elegirCarpetaSoportes_() {
+  if (!window.showDirectoryPicker) { sopSetEstado_("Este navegador no permite elegir carpetas. Use Elegir archivos o arrastre los PDF."); return; }
+  let dir;
+  try { dir = await window.showDirectoryPicker({ mode: "read" }); } catch (_) { return; }
+  const lista = [];
+  for await (const entry of dir.values()) {
+    if (entry.kind === "file" && /\.pdf$/i.test(entry.name)) lista.push(await entry.getFile());
+  }
+  agregarArchivosSoportes_(lista);
+}
+
+async function sha256Soportes_(file) {
+  if (!window.crypto || !window.crypto.subtle) throw new Error("Este navegador no puede calcular SHA-256 (se requiere contexto seguro).");
+  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function abrirPdfSoportes_(idx) {
+  soportesState.activeIdx = idx;
+  soportesState.pageNum = 1;
+  try {
+    const lib = await cargarPdfJsSoportes_();
+    soportesState.pdfDoc = await lib.getDocument({ data: await soportesState.files[idx].file.arrayBuffer() }).promise;
+  } catch (err) {
+    soportesState.pdfDoc = null;
+    sopSetEstado_(`No se pudo abrir el PDF: ${err.message}`, "#b91c1c");
+  }
+  renderSoportes();
+}
+
+async function pintarPaginaSoportes_() {
+  const doc = soportesState.pdfDoc, canvas = $("sopCanvas");
+  if (!doc || !canvas) return;
+  const page = await doc.getPage(soportesState.pageNum);
+  const vp = page.getViewport({ scale: soportesState.scale });
+  canvas.width = vp.width; canvas.height = vp.height;
+  await page.render({ canvasContext: canvas.getContext("2d"), viewport: vp }).promise;
+  const info = $("sopPagInfo");
+  if (info) info.textContent = `Página ${soportesState.pageNum} de ${doc.numPages}`;
+}
+
+function cambiarPaginaSoportes_(delta) {
+  const doc = soportesState.pdfDoc; if (!doc) return;
+  const n = soportesState.pageNum + delta;
+  if (n < 1 || n > doc.numPages) return;
+  soportesState.pageNum = n; pintarPaginaSoportes_();
+}
+
+function cambiarZoomSoportes_(delta) {
+  soportesState.scale = Math.min(3, Math.max(0.6, soportesState.scale + delta));
+  pintarPaginaSoportes_();
+}
+
+// ---------- Ajustes ----------
+function mesesFechasSoportes_(ini, fin) {
+  const d1 = parseDateSafe(ini), d2 = parseDateSafe(fin);
+  if (!d1 || !d2 || d2 < d1) return null;
+  return calcMonths(d1, d2);
+}
+
+// Aplica un ajuste a una experiencia del snapshot de trabajo y deja constancia en las asociaciones pendientes.
+function aplicarAjusteExperiencia_(expId, ajuste) {
+  const snap = soportesState.snap;
+  const exp = (snap.experiencias || []).find((x) => x.id === expId);
+  const orig = (soportesState.snapOriginal.experiencias || []).find((x) => x.id === expId);
+  if (!exp || !orig) return;
+  exp.isPertinent = ajuste.criterio === "pertinente";
+  exp.pertSource = exp.isPertinent ? "manual_in" : "manual_out";
+  exp.pertReason = `Ajuste manual: ${ajuste.justificacion}`;
+  if (!exp.isPertinent) {
+    exp.mesesValidos = 0;
+  } else if (ajuste.meses_manuales !== null && ajuste.meses_manuales !== undefined) {
+    exp.mesesValidos = ajuste.meses_manuales;
+  } else if (ajuste.fecha_inicio_certificado && ajuste.fecha_fin_certificado) {
+    exp.mesesValidos = mesesFechasSoportes_(ajuste.fecha_inicio_certificado, ajuste.fecha_fin_certificado) ?? sopNum_(orig.mesesPost);
+  } else {
+    exp.mesesValidos = sopNum_(orig.mesesPost);
+  }
+  exp.mesesValidos = +sopNum_(exp.mesesValidos).toFixed(2);
+  exp.ajuste_soporte = { ...ajuste };
+  const lista = (soportesState.asoc[soportesState.key] || []).filter((a) => a.validado || a.id_registro !== expId);
+  lista.push({ ...ajuste, id_registro: expId, tipo_registro: "experiencia", categoria: exp.categoria,
+    institucion: exp.institucion || "", titulo: exp.titulo || "", validado: false, fecha_registro: new Date().toISOString() });
+  soportesState.asoc[soportesState.key] = lista;
+  aplicarRecalculoSoportes_();
+}
+
+function revertirAjusteExperiencia_(expId) {
+  const snap = soportesState.snap, orig = (soportesState.snapOriginal.experiencias || []).find((x) => x.id === expId);
+  const exp = (snap.experiencias || []).find((x) => x.id === expId);
+  if (!exp || !orig) return;
+  Object.assign(exp, { isPertinent: orig.isPertinent, pertSource: orig.pertSource, pertReason: orig.pertReason, mesesValidos: orig.mesesValidos });
+  delete exp.ajuste_soporte;
+  soportesState.asoc[soportesState.key] = (soportesState.asoc[soportesState.key] || []).filter((a) => a.validado || a.id_registro !== expId);
+  aplicarRecalculoSoportes_();
+}
+
+async function guardarAjusteSoportes_() {
+  if (isReadOnlyRole() || !soportesState.snap) return;
+  const expId = soportesState.selExpId;
+  const just = $("sopJust").value.trim();
+  if (!just) { sopSetEstado_("La justificación es obligatoria.", "#b91c1c"); return; }
+  const ini = $("sopFechaIni").value, fin = $("sopFechaFin").value;
+  if (ini && fin && fin < ini) { sopSetEstado_("La fecha final es anterior a la inicial.", "#b91c1c"); return; }
+  const criterio = $("sopCriterio").value === "pertinente" ? "pertinente" : "no_pertinente";
+  const mesesRaw = $("sopMeses").value.trim();
+  let meses = null;
+  if (criterio === "pertinente" && mesesRaw !== "") {
+    meses = Number(mesesRaw.replace(",", "."));
+    if (!Number.isFinite(meses) || meses < 0) { sopSetEstado_("Los meses deben ser un número mayor o igual a 0.", "#b91c1c"); return; }
+    meses = Math.round(meses * 100) / 100;
+  }
+  const item = soportesState.files[soportesState.activeIdx];
+  let sha = "", nombre = "", pagina = "";
+  if (item && $("sopUsarPdf") && $("sopUsarPdf").checked) {
+    try { sha = await sha256Soportes_(item.file); } catch (err) { sopSetEstado_(err.message, "#b91c1c"); return; }
+    nombre = item.name; pagina = String(soportesState.pageNum);
+  }
+  const orig = soportesState.snapOriginal.experiencias.find((x) => x.id === expId);
+  aplicarAjusteExperiencia_(expId, {
+    criterio, meses_manuales: criterio === "pertinente" ? meses : null, meses_automaticos: sopNum_(orig && orig.mesesValidos),
+    sha256_archivo: sha, nombre_archivo: nombre, pagina,
+    fecha_inicio_certificado: ini, fecha_fin_certificado: fin,
+    fecha_inicio_excel: orig ? orig.fecha_inicio || "" : "", fecha_fin_excel: orig ? orig.fecha_fin || "" : "",
+    justificacion: just, fecha_ajuste: new Date().toISOString()
+  });
+  renderSoportes();
+  sopSetEstado_("Ajuste aplicado. Revise los totales y valide para crear la versión.", "#15803d");
+}
+
+// ---------- Validación: una versión nueva con evaluación + soportes ----------
+async function validarSoportesPersona_() {
+  if (isReadOnlyRole() || !soportesState.snap) return;
+  if (!state.currentUser || !state.currentUser.usuario) { sopSetEstado_("Inicie sesión como evaluador o administrador.", "#b91c1c"); return; }
+  const snap = soportesState.snap, orig = soportesState.snapOriginal;
+  const pendientes = (soportesState.asoc[soportesState.key] || []).filter((a) => !a.validado);
+  const ahora = typeof getLocalISOWithOffset === "function" ? getLocalISOWithOffset() : new Date().toISOString();
+  const evaluador = typeof getEvaluatorSignature === "function" ? getEvaluatorSignature() : state.currentUser.usuario;
+  const versionNueva = sopNum_(orig.version_revision) + 1;
+  if (!confirm(`Se creará la versión ${versionNueva} de ${snap.aspirante} (${snap.id_inscripcion}) con ${pendientes.length} ajuste(s) nuevo(s). ¿Continuar?`)) return;
+
+  const snapNuevo = sopClone_(snap);
+  snapNuevo.version_revision = versionNueva;
+  snapNuevo.timestamp_evaluacion = ahora;
+  snapNuevo.evaluador = evaluador;
+  snapNuevo.verificacion_soportes = true;
+
+  const resumen = (snapNuevo.experiencias || []).filter((x) => x.ajuste_soporte).map((x) =>
+    `${x.institucion}: ${x.isPertinent ? "pertinente" : "no pertinente"}, ${sopNum_(x.mesesValidos).toFixed(2)} m. ${x.ajuste_soporte.justificacion}`).join(" | ");
+  const rec = {
+    timestamp_evaluacion: ahora, evaluador, version_revision: versionNueva,
+    id_inscripcion: snap.id_inscripcion, codigo_nec: snap.codigo_nec, nombre_aspirante: snap.aspirante,
+    veredicto_final: snap.status === "CUMPLE" ? "CUMPLE" : "NO CUMPLE",
+    causal_no_cumple: snap.status === "CUMPLE" ? "" : (snap.motivo || ""),
+    meses_tecnicos_validados: 0, meses_docentes_validados: 0,
+    resumen_ejecutivo: `Verificación de soportes (v${versionNueva}). ${snap.motivo || ""} Técnica neta: ${sopNum_(snap.meses && snap.meses.tecnico_neto).toFixed(2)} m; docencia+SENA neta: ${sopNum_(snap.meses && snap.meses.docente_computado_neto).toFixed(2)} m.`,
+    observaciones_evaluador: `Verificación manual de soportes sobre la evaluación v${orig.version_revision}. ${resumen}`,
+    veredicto_fase2: "VERIFICADO MANUAL (soportes)",
+    fecha_grado_usada: snap.fecha_grado || "",
+    institucion_habilitante: snap.institucion_habilitante || "",
+    ruta_evaluacion: "F1 -> F2 (soportes manuales)",
+    accion_auditoria: `VERIFICACION_SOPORTES_V${versionNueva}`,
+    _snapshot_cierre: snapNuevo,
+    _extra_evaluaciones: {
+      titulos_academicos: snap.habilitante ? `${snap.habilitante.titulo} (${snap.habilitante.institucion || ""})` : "Sin título habilitante",
+      meses_tecnicos_brutos: sopNum_(snap.meses && snap.meses.tecnico_neto),
+      meses_docentes_brutos: sopNum_(snap.meses && snap.meses.docente_externo_neto),
+      meses_instructor_sena: sopNum_(snap.meses && snap.meses.sena_neto),
+      soportes_completos: `Sí: ${pendientes.length} ajuste(s) nuevo(s) en esta versión`,
+      resumen_fase2: resumen || "Sin cambios de soportes en esta versión."
+    }
+  };
+  const body = {
+    accion: "guardar_evaluacion_lote",
+    usuario: state.currentUser.usuario,
+    nombre_evaluador: state.currentUser.nombre_completo || state.currentUser.usuario,
+    rol: state.currentUser.rol,
+    registros: [rec],
+    soportes: [{ id_inscripcion: snap.id_inscripcion, codigo_nec: snap.codigo_nec, nombre_aspirante: snap.aspirante,
+      filas: pendientes.map((a) => ({ ...a })) }]
+  };
+
+  sopSetEstado_("Guardando en Sheets...");
+  try {
+    const res = await fetch(AUTH_WEBAPP_URL, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) });
+    const data = JSON.parse(await res.text());
+    if (!data || !data.ok) throw new Error(data?.error || "Error al guardar en Google Sheets.");
+    pendientes.forEach((a) => { a.validado = true; });
+    const verServidor = data.versiones && data.versiones[0] ? data.versiones[0].version_revision : versionNueva;
+    // Actualiza el Acta con la versión nueva, sin volver a consultar Sheets.
+    snapNuevo.version_revision = verServidor;
+    cierreState.snapshotCache.set(soportesState.key, snapNuevo);
+    cierreState.currentSnapshot = snapNuevo;
+    soportesState.snapOriginal = sopClone_(snapNuevo);
+    soportesState.snap = sopClone_(snapNuevo);
+    sopSetEstado_(`Guardado como versión ${verServidor}. El Acta ya muestra esta versión.`, "#15803d");
+    renderSoportes();
+  } catch (err) {
+    sopSetEstado_(`No se guardó: ${err.message}`, "#b91c1c");
+  }
+}
+
+// ---------- Pantalla ----------
+async function renderSoportes() {
+  const cuerpo = $("soportesCuerpo");
+  if (!cuerpo) return;
+  const recs = (typeof getCierreAvailableRecords === "function") ? getCierreAvailableRecords() : [];
+  if (!recs.length) {
+    cuerpo.innerHTML = `<div class="card" style="font-size:0.85rem;">No hay evaluaciones cargadas en Sheets. Cargue el lote en Valorar HV o revise la conexión.</div>`;
+    return;
+  }
+  const necs = [...new Set(recs.map((r) => r.codigo_nec).filter(Boolean))].sort();
+  if (!soportesState.nec || !necs.includes(soportesState.nec)) soportesState.nec = necs[0];
+  const personas = recs.filter((r) => r.codigo_nec === soportesState.nec)
+    .sort((a, b) => (Number(a.meritPos) || 999) - (Number(b.meritPos) || 999));
+  const opcNec = necs.map((n) => `<option value="${escapeHtml(n)}" ${n === soportesState.nec ? "selected" : ""}>${escapeHtml(n)}</option>`).join("");
+  const opcPer = personas.map((r) => `<option value="${escapeHtml(r.key)}" ${r.key === soportesState.key ? "selected" : ""}>#${escapeHtml(String(r.meritPos || "-"))} · ${escapeHtml(r.nombre_aspirante)} · ${escapeHtml(r.veredicto_final || "")}</option>`).join("");
+  const barra = `
+    <div class="card" style="margin-bottom:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <strong>Verificación de soportes</strong>
+      <label style="font-size:0.8rem;">NEC <select id="sopNec" style="min-width:220px;">${opcNec}</select></label>
+      <label style="font-size:0.8rem;">Instructor evaluado <select id="sopPersona" style="min-width:380px;"><option value="">— Seleccione —</option>${opcPer}</select></label>
+      <button type="button" class="btn btn-xs" id="btnSopVolverActa">Ver Acta</button>
+    </div>`;
+
+  if (!soportesState.snap) {
+    cuerpo.innerHTML = barra + `<div class="card" style="font-size:0.85rem; color:var(--text-muted);">Seleccione un instructor para revisar su evaluación guardada. También puede abrirlo desde el botón Verificar soportes del Acta.</div>`;
+    bindSoportes_();
+    return;
+  }
+
+  const snap = soportesState.snap, orig = soportesState.snapOriginal;
+  const exps = snap.experiencias || [];
+  const asocs = soportesState.asoc[soportesState.key] || [];
+  const pendientes = asocs.filter((a) => !a.validado).length;
+  const selExp = exps.find((x) => x.id === soportesState.selExpId) || null;
+  const origExp = selExp ? (orig.experiencias || []).find((x) => x.id === selExp.id) : null;
+  const cambio = orig.status !== snap.status || sopNum_(orig.meses && orig.meses.tecnico_neto) !== sopNum_(snap.meses && snap.meses.tecnico_neto);
+
+  const filas = exps.map((x) => {
+    const tipo = x.categoria === "tecnica" ? "Técnica" : x.categoria === "instructor_sena" ? "SENA" : "Docente";
+    const ajustada = Boolean(x.ajuste_soporte);
+    return `<tr style="${x.id === soportesState.selExpId ? "background:#eef2ff;" : ""}">
+      <td><input type="radio" name="sopExp" class="sop-exp" value="${escapeHtml(x.id || "")}" ${x.id === soportesState.selExpId ? "checked" : ""}></td>
+      <td><span class="badge badge-neutral">${tipo}</span></td>
+      <td><strong>${escapeHtml(x.titulo || "")}</strong><div style="font-size:0.72rem; color:var(--text-muted);">${escapeHtml(x.institucion || "")}</div></td>
+      <td style="font-size:0.74rem;">${escapeHtml(x.fecha_inicio || "")} → ${escapeHtml(x.fecha_fin || "")}</td>
+      <td style="font-size:0.74rem;">${x.isPertinent ? "Pertinente" : "Excluida"}${ajustada ? ` <span style="color:#b45309;">· ajustada</span>` : ""}</td>
+      <td style="font-size:0.74rem;"><strong>${sopNum_(x.mesesValidos).toFixed(2)} m</strong></td>
+    </tr>`;
+  }).join("");
+
+  const totales = `
+    <table style="width:100%; font-size:0.8rem;">
+      <thead><tr><th></th><th>Guardado</th><th>Con ajustes</th></tr></thead>
+      <tbody>
+        <tr><td>Veredicto</td><td><strong>${escapeHtml(orig.status || "")}</strong></td><td><strong style="color:${snap.status === "CUMPLE" ? "#15803d" : "#b91c1c"};">${escapeHtml(snap.status || "")}</strong></td></tr>
+        <tr><td>Técnica</td><td>${sopNum_(orig.meses && orig.meses.tecnico_neto).toFixed(2)} m</td><td>${sopNum_(snap.meses && snap.meses.tecnico_neto).toFixed(2)} m</td></tr>
+        <tr><td>Docencia + SENA</td><td>${sopNum_(orig.meses && orig.meses.docente_computado_neto).toFixed(2)} m</td><td>${sopNum_(snap.meses && snap.meses.docente_computado_neto).toFixed(2)} m</td></tr>
+      </tbody>
+    </table>
+    <div style="font-size:0.74rem; color:var(--text-muted); margin-top:6px;">${escapeHtml(snap.motivo || "")}</div>
+    <div style="font-size:0.7rem; color:var(--text-muted); margin-top:6px;">Los solapes se conservan como quedaron en la evaluación guardada. Versión actual: v${escapeHtml(String(orig.version_revision || ""))}.</div>`;
+
+  const formulario = selExp && !isReadOnlyRole() ? `
+    <div style="font-size:0.76rem; color:var(--text-muted); margin-bottom:8px;">
+      Excel: ${escapeHtml(origExp ? origExp.fecha_inicio || "" : "")} → ${escapeHtml(origExp ? origExp.fecha_fin || "" : "")} · guardado: ${sopNum_(origExp && origExp.mesesValidos).toFixed(2)} m · ${origExp && origExp.isPertinent ? "pertinente" : "excluida"}
+    </div>
+    <div style="display:grid; grid-template-columns:150px 150px 150px 1fr; gap:10px; align-items:start;">
+      <label style="font-size:0.76rem;">Inicio (certificado)<input type="date" id="sopFechaIni" style="width:100%;"></label>
+      <label style="font-size:0.76rem;">Fin (certificado)<input type="date" id="sopFechaFin" style="width:100%;"></label>
+      <label style="font-size:0.76rem;">Meses<input type="number" id="sopMeses" min="0" step="0.01" placeholder="Desde las fechas" value="${selExp.ajuste_soporte && selExp.ajuste_soporte.meses_manuales !== null && selExp.ajuste_soporte.meses_manuales !== undefined ? selExp.ajuste_soporte.meses_manuales : ""}" style="width:100%;"></label>
+      <label style="font-size:0.76rem;">Criterio<select id="sopCriterio" style="width:100%;"><option value="pertinente" ${selExp.isPertinent ? "selected" : ""}>Pertinente</option><option value="no_pertinente" ${!selExp.isPertinent ? "selected" : ""}>No pertinente</option></select></label>
+    </div>
+    <label style="font-size:0.76rem; display:block; margin-top:8px;">Justificación (obligatoria)
+      <textarea id="sopJust" rows="2" style="width:100%;">${escapeHtml(selExp.ajuste_soporte ? selExp.ajuste_soporte.justificacion || "" : "")}</textarea>
+    </label>
+    <label style="font-size:0.76rem; display:flex; gap:6px; align-items:center; margin-top:6px;">
+      <input type="checkbox" id="sopUsarPdf" ${soportesState.files[soportesState.activeIdx] ? "checked" : ""} ${soportesState.files[soportesState.activeIdx] ? "" : "disabled"}>
+      Asociar el PDF abierto (página ${soportesState.pageNum}) ${soportesState.files[soportesState.activeIdx] ? "" : "— abra un PDF para usarlo"}
+    </label>
+    <div style="display:flex; gap:6px; align-items:center; margin-top:8px; flex-wrap:wrap;">
+      <button type="button" class="btn btn-xs btn-primary" id="btnSopAplicar">Aplicar ajuste</button>
+      ${selExp.ajuste_soporte ? `<button type="button" class="btn btn-xs" id="btnSopRevertir">Revertir a lo guardado</button>` : ""}
+      <span id="sopEstado" style="font-size:0.76rem; color:var(--text-muted);"></span>
+    </div>` : (selExp ? "" : `<div style="font-size:0.8rem; color:var(--text-muted);">Seleccione una experiencia de la tabla para ajustarla.</div>`);
+
+  const pdfs = soportesState.files.length
+    ? soportesState.files.map((f, i) => `<li style="margin-bottom:4px;"><button type="button" class="btn btn-xs btn-sop-abrir" data-idx="${i}" style="${i === soportesState.activeIdx ? "font-weight:700;" : ""}">${escapeHtml(f.name)}</button></li>`).join("")
+    : `<li style="color:var(--text-muted);">Sin PDF cargados (puede ajustar sin PDF).</li>`;
+
+  cuerpo.innerHTML = barra + `
+    <div style="display:grid; grid-template-columns: 260px 1fr; gap:12px; align-items:start;">
+      <div class="card">
+        <strong style="font-size:0.85rem;">1. PDF en memoria</strong>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
+          <button type="button" class="btn btn-xs btn-primary" id="btnSopCarpeta" ${isReadOnlyRole() ? "disabled" : ""}>Elegir carpeta</button>
+          <button type="button" class="btn btn-xs" id="btnSopArchivos" ${isReadOnlyRole() ? "disabled" : ""}>Elegir archivos</button>
+          <input type="file" id="inputSopArchivos" accept="application/pdf" multiple style="display:none;">
+        </div>
+        <div id="sopDrop" style="margin-top:8px; border:1px dashed #94a3b8; border-radius:8px; padding:10px; font-size:0.76rem; text-align:center; color:var(--text-muted);">Arrastre aquí los PDF</div>
+        <ul style="list-style:none; padding:0; margin:8px 0 0; font-size:0.78rem;">${pdfs}</ul>
+        <p style="font-size:0.68rem; color:var(--text-muted); margin-top:8px;">Los PDF solo viven en memoria. La app no escribe en su carpeta.</p>
+      </div>
+      <div>
+        <div class="card" style="margin-bottom:12px;">
+          <strong style="font-size:0.85rem;">${escapeHtml(snap.aspirante || "")}</strong>
+          <span style="font-size:0.76rem; color:var(--text-muted);"> · ${escapeHtml(snap.id_inscripcion || "")} · ${escapeHtml(snap.codigo_nec || "")}</span>
+          <div style="margin-top:8px;">${totales}</div>
+          ${cambio ? `<div style="font-size:0.74rem; color:#b45309; margin-top:6px;">Hay cambios sin validar: el veredicto mostrado ya incluye los ajustes.</div>` : ""}
+        </div>
+        <div class="card" style="margin-bottom:12px;">
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
+            <button type="button" class="btn btn-xs" id="btnSopPrev" ${soportesState.pdfDoc ? "" : "disabled"}>◀</button>
+            <button type="button" class="btn btn-xs" id="btnSopNext" ${soportesState.pdfDoc ? "" : "disabled"}>▶</button>
+            <span id="sopPagInfo" style="font-size:0.76rem;"></span>
+            <button type="button" class="btn btn-xs" id="btnSopZoomOut" ${soportesState.pdfDoc ? "" : "disabled"}>−</button>
+            <button type="button" class="btn btn-xs" id="btnSopZoomIn" ${soportesState.pdfDoc ? "" : "disabled"}>+</button>
+          </div>
+          <div style="max-height:380px; overflow:auto; border:1px solid #e2e8f0; border-radius:8px; background:#f8fafc;">
+            ${soportesState.pdfDoc ? `<canvas id="sopCanvas" style="display:block; margin:0 auto;"></canvas>` : `<div style="padding:30px; text-align:center; color:var(--text-muted); font-size:0.8rem;">Seleccione un PDF para previsualizarlo.</div>`}
+          </div>
+        </div>
+        <div class="card" style="margin-bottom:12px;">
+          <strong style="font-size:0.85rem;">2. Experiencias evaluadas</strong>
+          <div style="overflow:auto; margin-top:8px;">
+            <table style="width:100%;"><thead><tr><th></th><th>Tipo</th><th>Cargo / institución</th><th>Rango guardado</th><th>Criterio</th><th>Neto</th></tr></thead>
+            <tbody>${filas || `<tr><td colspan="6" style="color:var(--text-muted);">Sin experiencias en esta evaluación.</td></tr>`}</tbody></table>
+          </div>
+        </div>
+        <div class="card" style="margin-bottom:12px;">
+          <strong style="font-size:0.85rem;">3. Ajustar la experiencia seleccionada</strong>
+          <div style="margin-top:8px;">${formulario}</div>
+        </div>
+        <div class="card">
+          <strong style="font-size:0.85rem;">4. Validar</strong>
+          <div style="font-size:0.76rem; color:var(--text-muted); margin-top:6px;">Ajustes pendientes: ${pendientes}. Validar crea la versión ${escapeHtml(String(sopNum_(orig.version_revision) + 1))} con evaluación y soportes.</div>
+          <div style="display:flex; gap:8px; align-items:center; margin-top:10px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm btn-success" id="btnSopValidar" ${isReadOnlyRole() ? "disabled" : ""}>Validar y crear nueva versión</button>
+            <span id="sopEstadoGlobal" style="font-size:0.78rem; color:var(--text-muted);"></span>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  bindSoportes_();
+  if (soportesState.pdfDoc) pintarPaginaSoportes_();
+}
+
+function bindSoportes_() {
+  const on = (id, fn) => { const el = $(id); if (el) el.addEventListener("click", fn); };
+  if ($("sopNec")) $("sopNec").addEventListener("change", (e) => { soportesState.nec = e.target.value; soportesState.key = ""; soportesState.snap = null; renderSoportes(); });
+  if ($("sopPersona")) $("sopPersona").addEventListener("change", (e) => { if (e.target.value) cargarPersonaSoportes_(e.target.value, null); });
+  on("btnSopVolverActa", () => switchAppView("cierre"));
+  on("btnSopCarpeta", elegirCarpetaSoportes_);
+  on("btnSopArchivos", () => $("inputSopArchivos").click());
+  if ($("inputSopArchivos")) $("inputSopArchivos").addEventListener("change", (e) => agregarArchivosSoportes_(Array.from(e.target.files || [])));
+  const drop = $("sopDrop");
+  if (drop && !isReadOnlyRole()) {
+    drop.addEventListener("dragover", (e) => e.preventDefault());
+    drop.addEventListener("drop", (e) => { e.preventDefault(); agregarArchivosSoportes_(Array.from(e.dataTransfer.files || [])); });
+  }
+  document.querySelectorAll(".btn-sop-abrir").forEach((b) => b.addEventListener("click", () => abrirPdfSoportes_(Number(b.dataset.idx))));
+  on("btnSopPrev", () => cambiarPaginaSoportes_(-1));
+  on("btnSopNext", () => cambiarPaginaSoportes_(1));
+  on("btnSopZoomIn", () => cambiarZoomSoportes_(0.2));
+  on("btnSopZoomOut", () => cambiarZoomSoportes_(-0.2));
+  document.querySelectorAll(".sop-exp").forEach((r) => r.addEventListener("change", () => { soportesState.selExpId = r.value; renderSoportes(); }));
+  const ini = $("sopFechaIni"), fin = $("sopFechaFin"), mes = $("sopMeses");
+  if (ini && fin && mes) {
+    const act = () => { const m = mesesFechasSoportes_(ini.value, fin.value); if (m !== null) mes.value = m.toFixed(2); };
+    ini.addEventListener("change", act); fin.addEventListener("change", act);
+  }
+  on("btnSopAplicar", guardarAjusteSoportes_);
+  on("btnSopRevertir", () => { revertirAjusteExperiencia_(soportesState.selExpId); renderSoportes(); sopSetEstado_("Revertido a lo guardado. Valide para registrar la versión."); });
+  on("btnSopValidar", validarSoportesPersona_);
+}
+
+(function hookSoportesView() {
+  const btn = document.querySelector('[data-view="soportes"]');
+  if (btn) btn.addEventListener("click", () => setTimeout(renderSoportes, 0));
+})();
