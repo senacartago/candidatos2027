@@ -16,7 +16,10 @@ const soportesState = {
   snap: null,         // copia de trabajo con los ajustes
   selExpId: null,     // experiencia seleccionada
   files: [], activeIdx: -1, pdfDoc: null, pageNum: 1, scale: 1.3,
-  asoc: {}            // { [key]: [ajuste pendiente o validado] }
+  asoc: {},           // { [key]: [ajuste pendiente o validado] }
+  propuestas: {},     // { 'archivo#pagina': {experiencia_id, motivo, estado} }
+  preFill: null,      // valores para llenar el formulario al usar una propuesta
+  barridoEnCurso: false
 };
 
 const sopClone_ = (o) => JSON.parse(JSON.stringify(o));
@@ -134,6 +137,7 @@ function agregarArchivosSoportes_(lista) {
     soportesState.files.push({ name: f.name, size: f.size, file: f });
   });
   renderSoportes();
+  barridoPendientePreview_();
 }
 
 async function elegirCarpetaSoportes_() {
@@ -423,9 +427,7 @@ async function renderSoportes() {
       <span id="sopEstado" style="font-size:0.76rem; color:var(--text-muted);"></span>
     </div>` : (selExp ? "" : `<div style="font-size:0.8rem; color:var(--text-muted);">Seleccione una experiencia de la tabla para ajustarla.</div>`);
 
-  const pdfs = soportesState.files.length
-    ? soportesState.files.map((f, i) => `<li style="margin-bottom:4px;"><button type="button" class="btn btn-xs btn-sop-abrir" data-idx="${i}" style="${i === soportesState.activeIdx ? "font-weight:700;" : ""}">${escapeHtml(f.name)}</button></li>`).join("")
-    : `<li style="color:var(--text-muted);">Sin PDF cargados (puede ajustar sin PDF).</li>`;
+  const pdfs = listaSoportesHtml_();
 
   cuerpo.innerHTML = barra + `
     <div style="display:grid; grid-template-columns: 260px 1fr; gap:12px; align-items:start;">
@@ -438,6 +440,7 @@ async function renderSoportes() {
         </div>
         <div id="sopDrop" style="margin-top:8px; border:1px dashed #94a3b8; border-radius:8px; padding:10px; font-size:0.76rem; text-align:center; color:var(--text-muted);">Arrastre aquí los PDF</div>
         <ul style="list-style:none; padding:0; margin:8px 0 0; font-size:0.78rem;">${pdfs}</ul>
+        ${botonDeepSeekSoportesHtml_()}
         <p style="font-size:0.68rem; color:var(--text-muted); margin-top:8px;">Los PDF solo viven en memoria. La app no escribe en su carpeta.</p>
       </div>
       <div>
@@ -511,6 +514,16 @@ function bindSoportes_() {
   on("btnSopAplicar", guardarAjusteSoportes_);
   on("btnSopRevertir", () => { revertirAjusteExperiencia_(soportesState.selExpId); renderSoportes(); sopSetEstado_("Revertido a lo guardado. Valide para registrar la versión."); });
   on("btnSopValidar", validarSoportesPersona_);
+  on("btnSopDeepseek", auditarSoportesDeepSeek_);
+  document.querySelectorAll(".btn-sop-usar").forEach((b) => b.addEventListener("click", () => usarPropuestaSoportes_(b.dataset.ref)));
+  if (soportesState.preFill && $("sopFechaIni")) {
+    const pf = soportesState.preFill;
+    $("sopFechaIni").value = pf.ini || "";
+    $("sopFechaFin").value = pf.fin || "";
+    if (pf.ini && pf.fin) { const m = mesesFechasSoportes_(pf.ini, pf.fin); if (m !== null && $("sopMeses")) $("sopMeses").value = m.toFixed(2); }
+    if ($("sopJust") && !$("sopJust").value.trim()) $("sopJust").value = pf.just;
+    soportesState.preFill = null;
+  }
 }
 
 (function hookSoportesView() {
