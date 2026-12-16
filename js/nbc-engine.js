@@ -162,8 +162,33 @@ function analyzeCandidateNBC(cand, masterNBCInfo, meta = null) {
   };
 }
 
+// Lee las cifras de cada alternativa del perfil, p. ej.:
+// "Alternativa 1: 24 meses de experiencia, distribuidos en 18 meses relacionados ... y 6 meses de docencia.
+//  Alternativa 2: 36 meses ..., distribuidos en 24 meses ... y 12 meses de docencia."
+function extraerRequisitosAlternativas(textoNormalizado) {
+  const i1 = textoNormalizado.search(/alternativa\s*1\s*:/);
+  const i2 = textoNormalizado.search(/alternativa\s*2\s*:/);
+  if (i1 < 0 || i2 <= i1) return null;
+  const leer = (seg) => {
+    const t = seg.match(/distribuidos\s+en\s+(\d+)\s+meses/);
+    const d = seg.match(/y\s+(\d+)\s+meses\s+de\s+docencia/);
+    return t && d ? { tec: Number(t[1]), doc: Number(d[1]) } : null;
+  };
+  const a1 = leer(textoNormalizado.slice(i1, i2));
+  const a2 = leer(textoNormalizado.slice(i2));
+  return a1 && a2 ? { a1, a2 } : null;
+}
+
 function parseRequirementsFromProfile(perfilText) {
   const norm = normalizeText(perfilText);
+  const cifras = extraerRequisitosAlternativas(norm);
+  if (cifras) {
+    $("reqTec1").value = cifras.a1.tec;   // Alternativa 1 -> Opción 1
+    $("reqDoc1").value = cifras.a1.doc;
+    $("reqTec2").value = cifras.a2.tec;   // Alternativa 2 -> Opción 2
+    $("reqDoc2").value = cifras.a2.doc;
+    return;
+  }
   const wordToNum = {
     seis: 6, ocho: 8, diez: 10, doce: 12, catorce: 14, quince: 15,
     dieciseis: 16, dieciocho: 18, veinte: 20, veinticuatro: 24,
